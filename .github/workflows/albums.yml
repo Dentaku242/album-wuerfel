@@ -1,0 +1,118 @@
+name: Albumliste
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+  push:
+    paths: [".github/workflows/albums.yml"]
+permissions:
+  contents: write
+concurrency: albumliste
+jobs:
+  albums:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sammlung von Discogs holen
+        shell: python
+        env:
+          DISCOGS_TOKEN: ${{ secrets.DISCOGS_TOKEN }}
+        run: |
+          import datetime, json, os, pathlib, re, sys, time, urllib.error, urllib.request
+
+          USER = "zwovierzwo"
+          API = os.environ.get("DISCOGS_API", "https://api.discogs.com")
+          PAUSE = float(os.environ.get("PAUSE", "1.1"))  # Discogs erlaubt 60 Abfragen pro Minute
+          CHUNK = 50          # Alben je Datei
+          MAX_MASTERS = 1500  # Originaljahre je Lauf, der Rest folgt an den nächsten Tagen
+          token = os.environ.get("DISCOGS_TOKEN", "").strip()
+          if not token:
+              sys.exit("Das Secret DISCOGS_TOKEN fehlt.")
+
+          def get(path):
+              for attempt in range(5):
+                  time.sleep(PAUSE)
+                  req = urllib.request.Request(API + path, headers={
+                      "User-Agent": "AlbumWuerfel/2.0", "Authorization": "Discogs token=" + token})
+                  try:
+                      with urllib.request.urlopen(req, timeout=30) as r:
+                          return json.load(r)
+                  except urllib.error.HTTPError as e:
+                      if e.code == 401:
+                          sys.exit("Discogs lehnt den Token ab (401). Bitte das Secret DISCOGS_TOKEN prüfen.")
+                      if e.code != 429 and e.code < 500:
+                          raise
+                  except (urllib.error.URLError, TimeoutError):
+                      pass
+                  time.sleep(PAUSE * 20 * (attempt + 1))
+              raise RuntimeError("Discogs antwortet nicht: " + path)
+
+          def clean(s):
+              return re.sub(r"\*$", "", re.sub(r"\s\(\d+\)$", "", s or ""))
+
+          def album(b):
+              names, artists = "", b.get("artists") or []
+              for i, x in enumerate(artists):
+                  join = x.get("join") or ","
+                  names += clean(x.get("anv") or x.get("name"))
+                  if i < len(artists) - 1:
+                      names += ", " if join == "," else " " + join + " "
+              f = (b.get("formats") or [{}])[0]
+              qty = str(f.get("qty") or "1")
+              name = (qty + " × " if qty.isdigit() and int(qty) > 1 else "") + (f.get("name") or "")
+              label = (b.get("labels") or [{}])[0].get("name")
+              tags = (b.get("genres") or [])[:1] + (b.get("styles") or [])[:1]
+              return {
+                  "id": b["id"], "m": b.get("master_id") or 0,
+                  "t": (b.get("title") or "Ohne Titel")[:120],
+                  "a": ("Verschiedene" if names == "Various" else names or "Unbekannt")[:80],
+                  "y": 0, "e": b.get("year") or 0,
+                  "f": ", ".join([x for x in [name] + (f.get("descriptions") or []) if x][:2])[:40],
+                  "l": clean(label)[:40], "g": ", ".join(dict.fromkeys(tags))[:40],
+              }
+
+          albums, page, pages = {}, 1, 1
+          while page <= pages:
+              d = get(f"/users/{USER}/collection/folders/0/releases?per_page=100&page={page}&sort=added&sort_order=asc")
+              pages = d["pagination"]["pages"]
+              for r in d["releases"]:
+                  a = album(r["basic_information"])
+                  albums[a["id"]] = a
+              page += 1
+          albums = list(albums.values())
+          if not albums:
+              sys.exit("Discogs meldet eine leere Sammlung. Die alte Liste bleibt.")
+
+          out = pathlib.Path("albums")
+          out.mkdir(exist_ok=True)
+          cache = pathlib.Path("masters.json")
+          years = json.loads(cache.read_text()) if cache.exists() else {}
+          todo = list(dict.fromkeys(str(a["m"]) for a in albums if a["m"] and str(a["m"]) not in years))
+          for m in todo[:MAX_MASTERS]:
+              try:
+                  years[m] = get("/masters/" + m).get("year") or 0
+              except urllib.error.HTTPError:
+                  years[m] = 0
+              except RuntimeError as e:
+                  print(e)
+                  break
+          cache.write_text(json.dumps(years, sort_keys=True))
+
+          for a in albums:
+              a["y"] = years.get(str(a.pop("m")), 0)
+          for old in out.glob("*.json"):
+              old.unlink()
+          chunks = [albums[i:i + CHUNK] for i in range(0, len(albums), CHUNK)]
+          for n, c in enumerate(chunks):
+              (out / f"{n}.json").write_text(json.dumps(c, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+          (out / "meta.json").write_text(json.dumps({
+              "total": len(albums), "chunk": CHUNK, "files": len(chunks), "date": datetime.date.today().isoformat()}))
+          print(f"{len(albums)} Alben in {len(chunks)} Dateien, {max(0, len(todo) - MAX_MASTERS)} Originaljahre offen")
+      - name: Liste speichern
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A albums masters.json
+          git diff --cached --quiet || git commit -m "Albumliste aktualisiert"
+          git push
